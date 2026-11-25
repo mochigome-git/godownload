@@ -295,13 +295,18 @@ func (q *QueryBuilder) buildURL() (string, error) {
 		params.Add(inf.column, fmt.Sprintf("in.(%s)", strings.Join(values, ",")))
 	}
 
-	// Add ORDER BY
-	for _, o := range q.orderBy {
-		direction := "desc"
-		if o.ascending {
-			direction = "asc"
+	// Add ORDER BY — PostgREST takes ONE comma-separated order param
+	// (order=created_at.asc,id.asc); repeating "order" is not applied.
+	if len(q.orderBy) > 0 {
+		parts := make([]string, 0, len(q.orderBy))
+		for _, o := range q.orderBy {
+			direction := "desc"
+			if o.ascending {
+				direction = "asc"
+			}
+			parts = append(parts, fmt.Sprintf("%s.%s", o.column, direction))
 		}
-		params.Add("order", fmt.Sprintf("%s.%s", o.column, direction))
+		params.Set("order", strings.Join(parts, ","))
 	}
 
 	// Add LIMIT

@@ -458,11 +458,70 @@ func (h *DownloadHandler) processTableWithInValues(
 	return allData, nil
 }
 
+// executeBatchQuery fetches every row for one batch of IN values, a page at a
+// time. A single request is capped by PostgREST's max-rows (1000 on Supabase
+// by default), which silently truncated exports to 1000 rows per batch.
+//
+// Pages are ordered by the requested order_by plus "id" as a tie-breaker, so
+// rows sharing a created_at are not skipped or repeated between pages. Tables
+// without an "id" column fall back to the requested order alone.
 func (h *DownloadHandler) executeBatchQuery(
 	ctx context.Context,
 	config TableConfig,
 	batchValues []any,
 ) ([]map[string]any, error) {
+	tieBreak := true
+	for _, o := range config.OrderBy {
+		if o.Column == "id" {
+			tieBreak = false
+		}
+	}
+
+	pageSize := DefaultPaginationSize
+	var allData []map[string]any
+	offset := 0
+
+	for {
+		limit := pageSize
+		if config.Limit > 0 {
+			remaining := config.Limit - len(allData)
+			if remaining <= 0 {
+				break
+			}
+			limit = min(pageSize, remaining)
+		}
+
+		page, err := h.buildBatchQuery(ctx, config, batchValues, tieBreak).
+			Limit(limit).Offset(offset).Execute()
+		if err != nil && tieBreak && offset == 0 {
+			// Most likely no "id" column on this table: retry without it.
+			h.logger.Warnw("Batch page with id tie-breaker failed, retrying without",
+				"schema", config.Schema, "table", config.Table, "error", err)
+			tieBreak = false
+			page, err = h.buildBatchQuery(ctx, config, batchValues, false).
+				Limit(limit).Offset(offset).Execute()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch batch page at offset %d: %w", offset, err)
+		}
+
+		allData = append(allData, page...)
+		if len(page) < limit {
+			break
+		}
+		offset += len(page)
+	}
+
+	return allData, nil
+}
+
+// buildBatchQuery builds the query for one batch of IN values (no paging).
+func (h *DownloadHandler) buildBatchQuery(
+	ctx context.Context,
+	config TableConfig,
+	batchValues []any,
+	tieBreak bool,
+) *supabase.QueryBuilder {
 	query := h.client.From(config.Table).WithContext(ctx)
 
 	if config.Schema != "" {
@@ -518,11 +577,11 @@ func (h *DownloadHandler) executeBatchQuery(
 		}
 	}
 
-	if config.Limit > 0 {
-		query = query.Limit(config.Limit)
+	if tieBreak {
+		query = query.Order("id", true)
 	}
 
-	return query.Execute()
+	return query
 }
 
 func splitIntoBatches(items []any, batchSize int) [][]any {
