@@ -2,7 +2,9 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +26,16 @@ type ExportRequest struct {
 	BatchSize   int               `json:"batch_size,omitempty"`
 	Concurrency int               `json:"concurrency,omitempty"`
 	GroupBy     string            `json:"group_by,omitempty"`
+	// DecimalsMap: column key → PLC decimal places. Numeric cells in those
+	// columns are written as value / 10^n (38600 with 2 → 386). Keys are the
+	// raw column keys, the same ones header_map uses.
+	DecimalsMap map[string]int `json:"decimals_map,omitempty"`
+}
+
+// columnMaps carries the per-column header names and decimal shifts.
+type columnMaps struct {
+	headers  map[string]string
+	decimals map[string]int
 }
 
 // ExportResponse contains the file information and signed URL
@@ -72,6 +84,7 @@ func (h *ExportHandler) ProcessExport(ctx context.Context, req *ExportRequest, u
 		"tables_count", len(req.Tables),
 		"group_by", req.GroupBy,
 		"has_header_map", len(req.HeaderMap) > 0,
+		"has_decimals_map", len(req.DecimalsMap) > 0,
 		"is_five_min", req.IsFiveMin,
 	)
 
@@ -91,14 +104,16 @@ func (h *ExportHandler) ProcessExport(ctx context.Context, req *ExportRequest, u
 		return nil, fmt.Errorf("failed to download data: %w", err)
 	}
 
+	cols := columnMaps{headers: req.HeaderMap, decimals: req.DecimalsMap}
+
 	var excelData []byte
 	switch {
 	case usesSheetLayout(req.Tables):
-		excelData, err = h.convertToExcelBySheet(ctx, req.Tables, downloadResp.Tables, req.HeaderMap, req.IsFiveMin)
+		excelData, err = h.convertToExcelBySheet(ctx, req.Tables, downloadResp.Tables, cols, req.IsFiveMin)
 	case req.GroupBy != "":
-		excelData, err = h.convertToExcelGrouped(ctx, downloadResp.Tables, req.HeaderMap, req.GroupBy, req.IsFiveMin)
+		excelData, err = h.convertToExcelGrouped(ctx, downloadResp.Tables, cols, req.GroupBy, req.IsFiveMin)
 	default:
-		excelData, err = h.convertToExcel(ctx, downloadResp.Tables, req.HeaderMap, req.IsFiveMin)
+		excelData, err = h.convertToExcel(ctx, downloadResp.Tables, cols, req.IsFiveMin)
 	}
 
 	if err != nil {
@@ -159,7 +174,7 @@ func (h *ExportHandler) ProcessExport(ctx context.Context, req *ExportRequest, u
 }
 
 // convertToExcelGrouped converts table data to Excel with sheets grouped by a column
-func (h *ExportHandler) convertToExcelGrouped(ctx context.Context, tables []TableData, headerMap map[string]string, groupBy string, isFiveMin bool) ([]byte, error) {
+func (h *ExportHandler) convertToExcelGrouped(ctx context.Context, tables []TableData, cols columnMaps, groupBy string, isFiveMin bool) ([]byte, error) {
 	f := excelize.NewFile()
 	defer f.Close()
 
@@ -277,7 +292,7 @@ func (h *ExportHandler) convertToExcelGrouped(ctx context.Context, tables []Tabl
 				"rows", len(transformedData),
 			)
 
-			h.writeSheetData(f, sheetName, transformedData, headerMap, excludeColumn)
+			h.writeSheetData(f, sheetName, transformedData, cols, excludeColumn)
 		}
 	}
 
@@ -463,21 +478,21 @@ func (h *ExportHandler) getUniqueSheetName(name string, used map[string]int) str
 	return name
 }
 
-func (h *ExportHandler) writeSheetData(f *excelize.File, sheetName string, data []map[string]any, headerMap map[string]string, excludeColumn string) {
+func (h *ExportHandler) writeSheetData(f *excelize.File, sheetName string, data []map[string]any, cols columnMaps, excludeColumn string) {
 	if len(data) == 0 {
 		return
 	}
 
 	h.sortByCreatedAt(data)
-	h.writeRows(f, sheetName, data, headerMap, h.getColumnOrder(data, excludeColumn))
+	h.writeRows(f, sheetName, data, cols, h.getColumnOrder(data, excludeColumn))
 }
 
 // writeRows writes a header row plus data rows in the given column order.
-func (h *ExportHandler) writeRows(f *excelize.File, sheetName string, data []map[string]any, headerMap map[string]string, columns []string) {
+func (h *ExportHandler) writeRows(f *excelize.File, sheetName string, data []map[string]any, cols columnMaps, columns []string) {
 	for colIdx, colName := range columns {
 		cell, _ := excelize.CoordinatesToCellName(colIdx+1, 1)
 		headerName := colName
-		if mapped, ok := headerMap[colName]; ok {
+		if mapped, ok := cols.headers[colName]; ok {
 			headerName = mapped
 		}
 		f.SetCellValue(sheetName, cell, headerName)
@@ -497,7 +512,7 @@ func (h *ExportHandler) writeRows(f *excelize.File, sheetName string, data []map
 		excelRow := rowIdx + 2
 		for colIdx, colName := range columns {
 			cell, _ := excelize.CoordinatesToCellName(colIdx+1, excelRow)
-			h.setCellValue(f, sheetName, cell, row[colName])
+			h.setCellValue(f, sheetName, cell, shiftDecimals(row[colName], cols.decimals[colName]))
 		}
 	}
 
@@ -508,7 +523,7 @@ func (h *ExportHandler) writeRows(f *excelize.File, sheetName string, data []map
 	}
 }
 
-func (h *ExportHandler) convertToExcel(ctx context.Context, tables []TableData, headerMap map[string]string, isFiveMin bool) ([]byte, error) {
+func (h *ExportHandler) convertToExcel(ctx context.Context, tables []TableData, cols columnMaps, isFiveMin bool) ([]byte, error) {
 	f := excelize.NewFile()
 	defer f.Close()
 
@@ -565,7 +580,7 @@ func (h *ExportHandler) convertToExcel(ctx context.Context, tables []TableData, 
 			continue
 		}
 
-		h.writeSheetData(f, sheetName, transformedData, headerMap, "")
+		h.writeSheetData(f, sheetName, transformedData, cols, "")
 	}
 
 	if !sheetCreated {
@@ -863,7 +878,7 @@ func (h *ExportHandler) convertToExcelBySheet(
 	ctx context.Context,
 	cfgs []TableConfig,
 	tables []TableData,
-	headerMap map[string]string,
+	cols columnMaps,
 	isFiveMin bool,
 ) ([]byte, error) {
 	var order []*layoutSheet
@@ -951,7 +966,7 @@ func (h *ExportHandler) convertToExcelBySheet(
 		if !s.inline {
 			h.sortByCreatedAt(s.rows)
 		}
-		h.writeRows(f, name, s.rows, headerMap, h.orderedColumns(s.rows, s.columns, s.hidden))
+		h.writeRows(f, name, s.rows, cols, h.orderedColumns(s.rows, s.columns, s.hidden))
 	}
 
 	if !created {
@@ -998,4 +1013,56 @@ func containsString(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// shiftDecimals divides a numeric cell value by 10^d (PLC decimal places).
+// Non-numeric values, and d <= 0, pass through unchanged. The result is
+// trimmed to 15 significant digits so float tails (386.00000000001) don't
+// reach the sheet.
+func shiftDecimals(v any, d int) any {
+	if d <= 0 || v == nil {
+		return v
+	}
+	if d > 10 {
+		d = 10
+	}
+	var n float64
+	switch x := v.(type) {
+	case float64:
+		n = x
+	case float32:
+		n = float64(x)
+	case int:
+		n = float64(x)
+	case int64:
+		n = float64(x)
+	case int32:
+		n = float64(x)
+	case json.Number:
+		f, err := x.Float64()
+		if err != nil {
+			return v
+		}
+		n = f
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return v
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return v
+		}
+		n = f
+	default:
+		return v
+	}
+	if math.IsNaN(n) || math.IsInf(n, 0) {
+		return v
+	}
+	r, err := strconv.ParseFloat(strconv.FormatFloat(n/math.Pow10(d), 'g', 15, 64), 64)
+	if err != nil {
+		return v
+	}
+	return r
 }
