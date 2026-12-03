@@ -81,12 +81,22 @@ build:
 	zip -j deployment.zip bootstrap
 	@echo "✅ Built: deployment.zip (x86_64)"
 
+.PHONY: build-arm compile-arm
+
 # Build for ARM64 (Graviton2 - ~20% cheaper)
 build-arm:
 	@echo "🔨 Building for ARM64 (Graviton2)..."
-	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags lambda.norpc -o bootstrap cmd/lambda/main.go
-	zip -j deployment.zip bootstrap
+	go run github.com/aws/aws-lambda-go/cmd/build-lambda-zip@latest -o deployment.zip bootstrap
 	@echo "✅ Built: deployment.zip (arm64)"
+
+# The Linux/arm64 variables apply to this target only.
+# The zip tool above has to run natively, so it must not inherit them.
+compile-arm: export GOOS := linux
+compile-arm: export GOARCH := arm64
+compile-arm: export CGO_ENABLED := 0
+compile-arm:
+	@echo Building for ARM64 (Graviton2)...
+	go build -tags lambda.norpc -o bootstrap ./cmd/lambda
 
 # SAM Makefile-builder target (used by `sam build` / `sam deploy` via
 # Metadata: BuildMethod: makefile in template.yaml). SAM calls this
