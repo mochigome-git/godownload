@@ -5,6 +5,7 @@
 # Using both sends the headers twice, and browsers refuse that.
 #
 # usage: live-settings.sh FUNCTION REGION
+# BEHIND_PROXY in the environment (.env) wins over the live value.
 # Prints nothing for a function that doesn't exist yet (template defaults).
 set -eu
 fn="$1"
@@ -33,5 +34,14 @@ if [ "$origins" = "None" ]; then origins=""; fi
 origins=$(printf '%s' "$origins" | tr -s '\t\r\n ' ',')
 
 origins="${origins%,}"
+
+if [ -n "${BEHIND_PROXY:-}" ]; then
+  proxy="$BEHIND_PROXY"
+elif [ "$proxy" = "true" ] && [ -n "$origins" ]; then
+  echo "The live function sends CORS headers itself and its URL has a CORS list too ($origins)." >&2
+  echo "Put BEHIND_PROXY=false in .env if the site calls the Function URL (GIM), or BEHIND_PROXY=true if it goes through CloudFront. Not deploying." >&2
+  exit 1
+fi
+
 # sam refuses an empty value
 echo "BehindProxy=$proxy CorsOrigins=${origins:-none}"
