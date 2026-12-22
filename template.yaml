@@ -9,7 +9,12 @@ Description: Supabase goDownload Service Lambda with Function URL (behind CloudF
 Globals:
   Function:
     Timeout: 300
-    MemorySize: 512
+    # Large exports need about 250 MB; the rest is for CPU, which grows with
+    # memory (1769 MB = one full core).
+    MemorySize: 1769
+    # Sheets are written to /tmp before zipping (~150 MB for a day of NK-3)
+    EphemeralStorage:
+      Size: 2048
 
 Parameters:
   SupabaseUrl:

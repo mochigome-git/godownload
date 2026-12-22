@@ -184,6 +184,26 @@ func (q *QueryBuilder) Offset(offset int) *QueryBuilder {
 
 // Execute runs the query and returns the results
 func (q *QueryBuilder) Execute() ([]map[string]any, error) {
+	body, err := q.ExecuteRaw()
+	if err != nil {
+		return nil, err
+	}
+
+	var result []map[string]any
+	if err := json.Unmarshal(body, &result); err != nil {
+		q.client.logger.Errorw("Failed to parse response",
+			"schema", q.schema,
+			"table", q.table,
+			"error", err,
+		)
+		return nil, fmt.Errorf("failed to parse response: %w", err)
+	}
+
+	return result, nil
+}
+
+// ExecuteRaw runs the query and returns the JSON array as received.
+func (q *QueryBuilder) ExecuteRaw() ([]byte, error) {
 	reqURL, err := q.buildURL()
 	if err != nil {
 		q.client.logger.Errorw("Failed to build URL",
@@ -255,24 +275,14 @@ func (q *QueryBuilder) Execute() ([]map[string]any, error) {
 		return nil, fmt.Errorf("supabase error (status %d): %s", resp.StatusCode, string(body))
 	}
 
-	var result []map[string]any
-	if err := json.Unmarshal(body, &result); err != nil {
-		q.client.logger.Errorw("Failed to parse response",
-			"schema", q.schema,
-			"table", q.table,
-			"error", err,
-		)
-		return nil, fmt.Errorf("failed to parse response: %w", err)
-	}
-
 	q.client.logger.Debugw("Query completed",
 		"schema", q.schema,
 		"table", q.table,
 		"duration_ms", duration.Milliseconds(),
-		"rows_returned", len(result),
+		"bytes", len(body),
 	)
 
-	return result, nil
+	return body, nil
 }
 
 func (q *QueryBuilder) buildURL() (string, error) {

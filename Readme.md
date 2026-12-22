@@ -296,6 +296,9 @@ curl -X POST http://localhost:8081/download \
 | ------------------------ | ------------------------------------------------------------- |
 | **Multiple sheets**      | Each table becomes a separate sheet                           |
 | **Header mapping**       | Optional `header_map` to rename columns (e.g., `uuid` → `ID`) |
+| **Decimal places**       | Optional `column_decimals` (`{"d800": 1}` writes d800 ÷ 10 as `0.0`). The response then has `decimals_applied: true` |
+| **Leaving out idle time** | Optional `thin`: `{"ranges": [{"from": "...", "to": "..."}], "every_seconds": 60}` keeps one row a minute inside the ranges; `0` keeps none. The response has `thin_applied: true` and `rows_left_out` |
+| **Large exports**        | Rows are handled a page at a time and sheets are streamed to `/tmp`: 61,000 rows (23,500 of them 141 values wide) take about 250 MB of memory |
 | **Auto column width**    | Columns sized based on content                                |
 | **Header styling**       | Bold + gray background                                        |
 | **Date formatting**      | Dates detected and formatted                                  |
