@@ -60,7 +60,8 @@ func main() {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+		w.Header().Set("Cache-Control", "no-store")
+		json.NewEncoder(w).Encode(handler.Health())
 	})
 
 	// Download endpoint (returns JSON)

@@ -140,10 +140,12 @@ func handleRequest(ctx context.Context, request events.LambdaFunctionURLRequest)
 	// Health check - no auth required
 	if strings.Contains(path, "/health") || path == "/health" {
 		headers["Content-Type"] = "application/json"
+		headers["Cache-Control"] = "no-store"
+		body, _ := json.Marshal(handler.Health())
 		return events.LambdaFunctionURLResponse{
 			StatusCode: 200,
 			Headers:    headers,
-			Body:       `{"status":"ok"}`,
+			Body:       string(body),
 		}, nil
 	}
 
