@@ -1,0 +1,54 @@
+# Deploys the package built by ci.yml to one target. Called by ci.yml only.
+
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: true
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.target }}
+    permissions:
+      contents: read
+      id-token: write # AWS login via GitHub OIDC (no stored AWS keys)
+    concurrency:
+      group: lambda-deploy-${{ inputs.target }}
+      cancel-in-progress: false
+    env:
+      TARGET: ${{ inputs.target }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      FUNCTION_NAME: ${{ vars.FUNCTION_NAME || 'godownload' }}
+    steps:
+      - name: Skip (no AWS account set)
+        if: env.AWS_ACCOUNT_ID == ''
+        run: |
+          echo "::notice::Environment '$TARGET' has no AWS_ACCOUNT_ID variable: not deployed."
+          echo "### $TARGET: skipped (no AWS_ACCOUNT_ID)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v7
+        if: env.AWS_ACCOUNT_ID != ''
+
+      - uses: actions/download-artifact@v8
+        if: env.AWS_ACCOUNT_ID != ''
+        with:
+          name: lambda
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        if: env.AWS_ACCOUNT_ID != ''
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/godownload-deploy
+          role-session-name: godownload-${{ inputs.target }}-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-southeast-1' }}
+
+      - name: Update the function and check it
+        if: env.AWS_ACCOUNT_ID != ''
+        run: |
+          ./scripts/deploy-lambda.sh "$FUNCTION_NAME" deployment.zip
+          echo "### $TARGET: deployed ${GITHUB_SHA::7}" >> "$GITHUB_STEP_SUMMARY"

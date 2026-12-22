@@ -105,6 +105,8 @@ make lint              # Lint code
 
 ## Deployment Methods
 
+Merging to `main` deploys to `dev`, `gim` and `gcl` automatically: see [docs/deploy.md](docs/deploy.md). The methods below are for deploying by hand.
+
 ### Method 1: SAM CLI (Recommended)
 
 SAM handles Lambda, API Gateway, IAM roles, and CloudFormation automatically.

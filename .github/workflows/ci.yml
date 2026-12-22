@@ -1,0 +1,97 @@
+# Tests every pull request; on main, also deploys to Lambda.
+#
+#   pull request   → test and build, no deploy
+#   push to main   → deploys dev, then gim and gcl once dev is healthy
+#   Run workflow   → Actions → CI → Run workflow (on main), pick one target or all
+#
+# Each target is a GitHub Environment (dev / gim / gcl) that names its AWS account in the
+# variable AWS_ACCOUNT_ID. A target without it is skipped. Setup: docs/deploy.md.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'scripts/deploy-lambda.sh'
+      - '.github/workflows/**'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Where to deploy
+        type: choice
+        options: [all, dev, gim, gcl]
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then echo "::error::Run 'make fmt'. Not formatted: $files"; exit 1; fi
+      - run: go vet ./...
+      - run: go test ./...
+
+      # Same flags as compile-arm in the Makefile
+      - name: Build for Lambda (arm64)
+        env:
+          GOOS: linux
+          GOARCH: arm64
+          CGO_ENABLED: '0'
+        run: |
+          go build -tags lambda.norpc -o bootstrap ./cmd/lambda
+          zip -j deployment.zip bootstrap
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lambda
+          path: deployment.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  dev:
+    needs: build
+    if: >-
+      github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+      (github.event_name == 'push' || contains(fromJSON('["all","dev"]'), inputs.target))
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      target: dev
+
+  # Runs after dev passed, or when Run workflow left dev out
+  customers:
+    needs: [build, dev]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      contains(fromJSON('["success","skipped"]'), needs.dev.result) &&
+      github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+      (github.event_name == 'push' || inputs.target != 'dev')
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON((github.event_name == 'push' || inputs.target == 'all') && '["gim","gcl"]' || format('["{0}"]', inputs.target)) }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      target: ${{ matrix.target }}
