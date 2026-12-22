@@ -84,8 +84,7 @@ build:
 .PHONY: build-arm compile-arm
 
 # Build for ARM64 (Graviton2 - ~20% cheaper)
-build-arm:
-	@echo "🔨 Building for ARM64 (Graviton2)..."
+build-arm: compile-arm
 	go run github.com/aws/aws-lambda-go/cmd/build-lambda-zip@latest -o deployment.zip bootstrap
 	@echo "✅ Built: deployment.zip (arm64)"
 
@@ -95,7 +94,7 @@ compile-arm: export GOOS := linux
 compile-arm: export GOARCH := arm64
 compile-arm: export CGO_ENABLED := 0
 compile-arm:
-	@echo Building for ARM64 (Graviton2)...
+	@echo "🔨 Building for ARM64 (Graviton2)..."
 	go build -tags lambda.norpc -o bootstrap ./cmd/lambda
 
 # SAM Makefile-builder target (used by `sam build` / `sam deploy` via
@@ -127,8 +126,10 @@ deploy: build-arm
 	@echo "🚀 Building with SAM..."
 	sam build --template template.yaml
 	@echo "🚀 Deploying with SAM..."
+	@live=$$(sh scripts/live-settings.sh $(FUNCTION_NAME) $(AWS_REGION)) || exit 1; \
+	echo "Keeping live settings: $$live"; \
 	sam deploy --template template.yaml --region $(AWS_REGION) \
-			--parameter-overrides \
+			--parameter-overrides $$live \
 				SupabaseUrl="$(SUPABASE_URL)" \
 				SupabaseServiceKey="$(SUPABASE_SERVICE_KEY)" \
 				FlattenJsonb="$(FLATTEN_JSONB)" \
@@ -167,13 +168,19 @@ create-function: build-arm
 		--region $(AWS_REGION)
 	@echo "✅ Function created!"
 
-# Update existing Lambda function code
+# Update existing Lambda function code, and its limits (same as template.yaml).
+# Leaves the environment variables and CORS settings alone.
 update-function: build-arm $(REGION_CACHE)
 	@echo "🔄 Updating Lambda function code..."
 	aws lambda update-function-code \
 		--function-name $(FUNCTION_NAME) \
 		--zip-file fileb://deployment.zip \
 		--region $$(cat $(REGION_CACHE))
+	aws lambda wait function-updated --function-name $(FUNCTION_NAME) --region $$(cat $(REGION_CACHE))
+	aws lambda update-function-configuration \
+		--function-name $(FUNCTION_NAME) \
+		--memory-size 1769 --timeout 300 --ephemeral-storage Size=2048 \
+		--region $$(cat $(REGION_CACHE)) --query LastUpdateStatus
 	@echo "✅ Function updated!"
 
 # Update Lambda function configuration

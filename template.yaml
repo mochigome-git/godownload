@@ -5,6 +5,7 @@ Description: Supabase goDownload Service Lambda with Function URL (behind CloudF
 # Every runtime setting lives here. `sam deploy` resets the function to
 # exactly this template, so anything changed only in the console is lost
 # on the next deploy. Change settings here (or in .env), never in the console.
+# Exception: `make deploy` keeps the live CORS origins and BEHIND_PROXY.
 
 Globals:
   Function:
@@ -44,6 +45,17 @@ Parameters:
   StorageExpiryHours:
     Type: String
     Default: "24"
+  # `make deploy` fills these two in from the live function.
+  BehindProxy:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+  CorsOrigins:
+    Type: CommaDelimitedList
+    Default: none
+
+Conditions:
+  HasCorsOrigins: !Not [!Equals [!Join ["", !Ref CorsOrigins], none]]
 
 Resources:
   DownloadFunction:
@@ -60,8 +72,8 @@ Resources:
           SUPABASE_URL: !Ref SupabaseUrl
           SUPABASE_SERVICE_KEY: !Ref SupabaseServiceKey
           ENV: !Ref Environment
-          # Called via CloudFront: the Lambda sends CORS headers itself
-          BEHIND_PROXY: "true"
+          # "true" = called via CloudFront, the Lambda sends CORS headers itself
+          BEHIND_PROXY: !Ref BehindProxy
           FLATTEN_JSONB: !Ref FlattenJsonb
           HIDDEN_COLUMNS: !Ref HiddenColumns
           JOIN_MAPPINGS: !Ref JoinMappings
@@ -73,8 +85,15 @@ Resources:
         #   NONE    = public URL (current)
         #   AWS_IAM = only CloudFront (OAC) can call it
         AuthType: NONE
-        # No Cors block: behind CloudFront the Lambda handles CORS
-        # (BEHIND_PROXY=true). Two CORS sources = duplicate headers.
+        # Only for a site called on the Function URL itself. Behind CloudFront
+        # the Lambda handles CORS. Two CORS sources = duplicate headers.
+        Cors: !If
+          - HasCorsOrigins
+          - AllowOrigins: !Ref CorsOrigins
+            AllowMethods: ["GET", "POST"]
+            AllowHeaders: ["content-type", "x-app-authorization"]
+            MaxAge: 86400
+          - !Ref AWS::NoValue
     Metadata:
       BuildMethod: makefile
 
