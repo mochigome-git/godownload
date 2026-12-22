@@ -233,7 +233,25 @@ func (h *DownloadHandler) processTableWithPagination(
 	config TableConfig,
 ) ([]map[string]any, error) {
 	var allData []map[string]any
-	pageSize := DefaultPaginationSize
+	err := h.forEachPage(ctx, config, func(raw []byte) (int, error) {
+		var page []map[string]any
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return 0, fmt.Errorf("failed to parse page: %w", err)
+		}
+		allData = append(allData, page...)
+		return len(page), nil
+	})
+	return allData, err
+}
+
+// forEachPage fetches every row of a plain-filter query, a page at a time,
+// and hands each page's JSON array to fn. fn returns the page's row count.
+func (h *DownloadHandler) forEachPage(
+	ctx context.Context,
+	config TableConfig,
+	fn func(raw []byte) (int, error),
+) error {
+	total := 0
 	offset := 0
 
 	// Determine the ordering column for pagination
@@ -247,12 +265,20 @@ func (h *DownloadHandler) processTableWithPagination(
 	h.logger.Infow("Starting paginated fetch",
 		"schema", config.Schema,
 		"table", config.Table,
-		"page_size", pageSize,
+		"page_size", DefaultPaginationSize,
 		"order_column", orderColumn,
 		"order_ascending", orderAscending,
 	)
 
 	for {
+		pageSize := DefaultPaginationSize
+		if config.Limit > 0 {
+			if total >= config.Limit {
+				break
+			}
+			pageSize = min(pageSize, config.Limit-total)
+		}
+
 		h.logger.Debugw("Fetching page",
 			"schema", config.Schema,
 			"table", config.Table,
@@ -319,48 +345,36 @@ func (h *DownloadHandler) processTableWithPagination(
 		query = query.Limit(pageSize).Offset(offset)
 
 		// Execute query
-		pageData, err := query.Execute()
+		raw, err := query.ExecuteRaw()
 		if err != nil {
-			return nil, fmt.Errorf("failed to fetch page at offset %d: %w", offset, err)
+			return fmt.Errorf("failed to fetch page at offset %d: %w", offset, err)
 		}
+		n, err := fn(raw)
+		if err != nil {
+			return err
+		}
+		total += n
 
 		h.logger.Debugw("Page fetched",
 			"schema", config.Schema,
 			"table", config.Table,
-			"rows_in_page", len(pageData),
-			"total_so_far", len(allData)+len(pageData),
+			"rows_in_page", n,
+			"total_so_far", total,
 		)
 
-		// No more data
-		if len(pageData) == 0 {
-			break
+		if n < pageSize {
+			break // last page
 		}
-
-		// Append to results
-		allData = append(allData, pageData...)
-
-		// Check if we got less than pageSize (last page)
-		if len(pageData) < pageSize {
-			break
-		}
-
-		// Check if user specified a limit
-		if config.Limit > 0 && len(allData) >= config.Limit {
-			allData = allData[:config.Limit]
-			break
-		}
-
-		// Move to next page
 		offset += pageSize
 	}
 
 	h.logger.Infow("Pagination complete",
 		"schema", config.Schema,
 		"table", config.Table,
-		"total_rows", len(allData),
+		"total_rows", total,
 	)
 
-	return allData, nil
+	return nil
 }
 
 // processTableWithInValues handles batch IN queries (original logic)
@@ -657,67 +671,83 @@ func groupByFiveMinutes(data []map[string]any, mode FiveMinMode) []map[string]an
 	if len(data) == 0 {
 		return data
 	}
-
-	type bucket struct {
-		bucketTime time.Time
-		lastTime   time.Time
-		last       map[string]any
-		sums       map[string]float64
-		counts     map[string]int
-	}
-
-	buckets := make(map[string]*bucket)
-	var order []string
-
+	g := newFiveMinGrouper(mode)
 	for _, row := range data {
-		ts, ok := parseAnyTime(row["created_at"])
-		if !ok {
-			continue // still skip rows without a usable timestamp
-		}
-		bt := ts.Truncate(5 * time.Minute) // works for any UTC offset
+		g.add(row)
+	}
+	return g.rows()
+}
 
-		var sb strings.Builder
-		for _, k := range fiveMinEntityKeys {
-			sb.WriteString(fmt.Sprint(row[k]))
-			sb.WriteByte('|')
-		}
-		sb.WriteString(bt.UTC().Format(time.RFC3339))
-		key := sb.String()
+type fiveMinBucket struct {
+	bucketTime time.Time
+	lastTime   time.Time
+	last       map[string]any
+	sums       map[string]float64
+	counts     map[string]int
+}
 
-		b, exists := buckets[key]
-		if !exists {
-			b = &bucket{
-				bucketTime: bt,
-				sums:       map[string]float64{},
-				counts:     map[string]int{},
-			}
-			buckets[key] = b
-			order = append(order, key)
-		}
+// fiveMinGrouper does the same row by row, so only one row per bucket is
+// ever held.
+type fiveMinGrouper struct {
+	mode    FiveMinMode
+	buckets map[string]*fiveMinBucket
+	order   []string
+}
 
-		if b.last == nil || !ts.Before(b.lastTime) {
-			b.last = row
-			b.lastTime = ts
-		}
+func newFiveMinGrouper(mode FiveMinMode) *fiveMinGrouper {
+	return &fiveMinGrouper{mode: mode, buckets: make(map[string]*fiveMinBucket)}
+}
 
-		if mode == FiveMinAvg {
-			for col, val := range row {
-				if f, ok := toFloat(val); ok {
-					b.sums[col] += f
-					b.counts[col]++
-				}
+func (g *fiveMinGrouper) add(row map[string]any) {
+	ts, ok := parseAnyTime(row["created_at"])
+	if !ok {
+		return // skip rows without a usable timestamp
+	}
+	bt := ts.Truncate(5 * time.Minute) // works for any UTC offset
+
+	var sb strings.Builder
+	for _, k := range fiveMinEntityKeys {
+		sb.WriteString(fmt.Sprint(row[k]))
+		sb.WriteByte('|')
+	}
+	sb.WriteString(bt.UTC().Format(time.RFC3339))
+	key := sb.String()
+
+	b, exists := g.buckets[key]
+	if !exists {
+		b = &fiveMinBucket{
+			bucketTime: bt,
+			sums:       map[string]float64{},
+			counts:     map[string]int{},
+		}
+		g.buckets[key] = b
+		g.order = append(g.order, key)
+	}
+
+	if b.last == nil || !ts.Before(b.lastTime) {
+		b.last = row
+		b.lastTime = ts
+	}
+
+	if g.mode == FiveMinAvg {
+		for col, val := range row {
+			if f, ok := toFloat(val); ok {
+				b.sums[col] += f
+				b.counts[col]++
 			}
 		}
 	}
+}
 
-	result := make([]map[string]any, 0, len(buckets))
-	for _, key := range order {
-		b := buckets[key]
+func (g *fiveMinGrouper) rows() []map[string]any {
+	result := make([]map[string]any, 0, len(g.buckets))
+	for _, key := range g.order {
+		b := g.buckets[key]
 		out := make(map[string]any, len(b.last)+1)
 		for k, v := range b.last {
 			out[k] = v
 		}
-		if mode == FiveMinAvg {
+		if g.mode == FiveMinAvg {
 			for col, sum := range b.sums {
 				out[col] = sum / float64(b.counts[col])
 			}

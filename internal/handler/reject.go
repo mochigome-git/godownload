@@ -58,10 +58,19 @@ var (
 )
 
 func isRejectKey(k string) bool {
+	if !maybeRejectKey(k) {
+		return false
+	}
 	if _, ok := rejectCodeFromKey(k); ok {
 		return true
 	}
 	return rejectRemarkRe.MatchString(k)
+}
+
+// maybeRejectKey is a cheap first check. Both patterns are run for every
+// value of every row, and nearly all keys are PLC addresses.
+func maybeRejectKey(k string) bool {
+	return len(k) > 3 && (k[0]|0x20 == 'r' || k[0]|0x20 == 'c')
 }
 
 // rejectCodeFromValue normalises a remark value the same way codes are
@@ -94,6 +103,9 @@ func rejectCodeFromValue(v any) (string, bool) {
 
 // rejectCodeFromKey mirrors production.job_reject_keys.
 func rejectCodeFromKey(key string) (string, bool) {
+	if !maybeRejectKey(key) {
+		return "", false
+	}
 	switch strings.ToLower(key) {
 	case "reject_output", "reject_count":
 		return "", false
@@ -326,7 +338,7 @@ func (t *DataTransformer) applyRejectLabels(result map[string]any, machineID any
 	// chN_remark: translate the value, keep the column. Unregistered values
 	// (e.g. 0 / "OK" when nothing was rejected) are left untouched.
 	for key, val := range result {
-		if !rejectRemarkRe.MatchString(key) {
+		if !maybeRejectKey(key) || !rejectRemarkRe.MatchString(key) {
 			continue
 		}
 		if code, ok := rejectCodeFromValue(val); ok {

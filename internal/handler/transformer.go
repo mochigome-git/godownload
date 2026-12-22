@@ -19,6 +19,7 @@ type DataTransformer struct {
 
 	// Cache for foreign key lookups: "schema.table" -> { "fk_value" -> "display_value" }
 	fkCache   map[string]map[string]string
+	fkLooked  map[string]struct{} // "schema.table/fk_value" already queried, found or not
 	fkCacheMu sync.RWMutex
 
 	rejectLabelsOn bool                         // set by the export handler
@@ -33,6 +34,7 @@ func NewDataTransformer(client *supabase.Client, cfg *config.Config, logger *zap
 		config:       cfg,
 		logger:       logger,
 		fkCache:      make(map[string]map[string]string),
+		fkLooked:     make(map[string]struct{}),
 		rejectLabels: make(map[string]map[string]string),
 	}
 }
@@ -56,56 +58,7 @@ func (t *DataTransformer) TransformTableData(
 		"flatten_jsonb_total", len(t.config.FlattenJSONB),
 	)
 
-	// Log all configured join mappings for debugging
-	for i, m := range t.config.JoinMappings {
-		t.logger.Infow("Configured join mapping",
-			"index", i,
-			"source", fmt.Sprintf("%s.%s.%s", m.Schema, m.Table, m.Column),
-			"foreign", fmt.Sprintf("%s.%s.%s.%s", m.ForeignSchema, m.ForeignTable, m.ForeignKey, m.DisplayColumn),
-			"output", m.OutputName,
-		)
-	}
-
-	// Find applicable mappings for this table
-	var applicableMappings []config.JoinMapping
-	for _, m := range t.config.JoinMappings {
-		t.logger.Debugw("Checking mapping",
-			"mapping_schema", m.Schema,
-			"mapping_table", m.Table,
-			"current_schema", schema,
-			"current_table", table,
-			"match", m.Schema == schema && m.Table == table,
-		)
-		if m.Schema == schema && m.Table == table {
-			applicableMappings = append(applicableMappings, m)
-			t.logger.Infow("Found applicable join mapping",
-				"column", m.Column,
-				"foreign_table", m.ForeignSchema+"."+m.ForeignTable,
-				"foreign_key", m.ForeignKey,
-				"display_column", m.DisplayColumn,
-				"output_name", m.OutputName,
-			)
-		}
-	}
-
-	t.logger.Infow("Applicable mappings found",
-		"count", len(applicableMappings),
-		"schema", schema,
-		"table", table,
-	)
-
-	// Batch fetch all FK display values
-	if len(applicableMappings) > 0 {
-		if err := t.prefetchFKValues(ctx, applicableMappings, data); err != nil {
-			t.logger.Warnw("Failed to prefetch FK values, continuing without joins",
-				"error", err,
-			)
-		}
-	}
-
-	if t.rejectLabelsOn && hasRejectKeys(data) {
-		t.prefetchRejectLabels(ctx, rejectMachineColumn, data)
-	}
+	applicableMappings := t.prepare(ctx, schema, table, data)
 	// Transform each row
 	result := make([]map[string]any, 0, len(data))
 	for _, row := range data {
@@ -128,37 +81,56 @@ func (t *DataTransformer) TransformTableData(
 	return result, nil
 }
 
+// prepare loads the display names the rows need (those not loaded yet) and
+// returns the join mappings to pass to transformRow.
+func (t *DataTransformer) prepare(
+	ctx context.Context,
+	schema, table string,
+	data []map[string]any,
+) []config.JoinMapping {
+	var mappings []config.JoinMapping
+	for _, m := range t.config.JoinMappings {
+		if m.Schema == schema && m.Table == table {
+			mappings = append(mappings, m)
+		}
+	}
+	if len(mappings) > 0 {
+		if err := t.prefetchFKValues(ctx, mappings, data); err != nil {
+			t.logger.Warnw("Failed to prefetch FK values, continuing without joins",
+				"error", err,
+			)
+		}
+	}
+	if t.rejectLabelsOn && hasRejectKeys(data) {
+		t.prefetchRejectLabels(ctx, rejectMachineColumn, data)
+	}
+	return mappings
+}
+
 // prefetchFKValues batch fetches FK display values for all mappings
 func (t *DataTransformer) prefetchFKValues(ctx context.Context, mappings []config.JoinMapping, data []map[string]any) error {
 	for _, mapping := range mappings {
-		// Collect unique FK values for this mapping
+		// Collect the FK values not looked up yet
+		cacheKey := fmt.Sprintf("%s.%s", mapping.ForeignSchema, mapping.ForeignTable)
 		seen := make(map[string]bool)
 		var values []any
 
+		t.fkCacheMu.RLock()
 		for _, row := range data {
 			if val, ok := row[mapping.Column]; ok && val != nil {
 				strVal := fmt.Sprintf("%v", val)
-				if strVal != "" && strVal != "<nil>" && !seen[strVal] {
-					seen[strVal] = true
+				if strVal == "" || strVal == "<nil>" || seen[strVal] {
+					continue
+				}
+				seen[strVal] = true
+				if _, done := t.fkLooked[cacheKey+"/"+strVal]; !done {
 					values = append(values, val)
 				}
 			}
 		}
+		t.fkCacheMu.RUnlock()
 
 		if len(values) == 0 {
-			t.logger.Warnw("No FK values found in data for column",
-				"column", mapping.Column,
-				"data_sample_keys", func() []string {
-					if len(data) > 0 {
-						keys := make([]string, 0)
-						for k := range data[0] {
-							keys = append(keys, k)
-						}
-						return keys
-					}
-					return nil
-				}(),
-			)
 			continue
 		}
 
@@ -221,8 +193,10 @@ func (t *DataTransformer) prefetchFKValues(ctx context.Context, mappings []confi
 		}
 
 		// Cache the results
-		cacheKey := fmt.Sprintf("%s.%s", mapping.ForeignSchema, mapping.ForeignTable)
 		t.fkCacheMu.Lock()
+		for _, v := range values {
+			t.fkLooked[cacheKey+"/"+fmt.Sprintf("%v", v)] = struct{}{}
+		}
 		if t.fkCache[cacheKey] == nil {
 			t.fkCache[cacheKey] = make(map[string]string)
 		}
@@ -359,6 +333,7 @@ func (t *DataTransformer) flattenJSONB(result map[string]any, value any) {
 func (t *DataTransformer) ClearCache() {
 	t.fkCacheMu.Lock()
 	t.fkCache = make(map[string]map[string]string)
+	t.fkLooked = make(map[string]struct{})
 	t.fkCacheMu.Unlock()
 	t.rejectMu.Lock()
 	t.rejectLabels = make(map[string]map[string]string)

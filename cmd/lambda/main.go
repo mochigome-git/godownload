@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime/debug"
+	"strconv"
 	"strings"
 
 	"godownload/internal/auth"
@@ -30,6 +32,12 @@ var (
 
 func init() {
 	log = logger.Init()
+
+	// Let Go collect harder near the Lambda's memory size instead of being
+	// killed for passing it.
+	if mb, err := strconv.Atoi(os.Getenv("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")); err == nil && mb > 0 {
+		debug.SetMemoryLimit(int64(mb) << 20 * 3 / 4)
+	}
 
 	isLocal = os.Getenv("AWS_SAM_LOCAL") == "true" || os.Getenv("ENV") == "development"
 
@@ -132,10 +140,12 @@ func handleRequest(ctx context.Context, request events.LambdaFunctionURLRequest)
 	// Health check - no auth required
 	if strings.Contains(path, "/health") || path == "/health" {
 		headers["Content-Type"] = "application/json"
+		headers["Cache-Control"] = "no-store"
+		body, _ := json.Marshal(handler.Health())
 		return events.LambdaFunctionURLResponse{
 			StatusCode: 200,
 			Headers:    headers,
-			Body:       `{"status":"ok"}`,
+			Body:       string(body),
 		}, nil
 	}
 
